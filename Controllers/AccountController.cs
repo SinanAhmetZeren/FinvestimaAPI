@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using FinvestimaAPI.Data;
 using FinvestimaAPI.Dtos.RegisterLoginDtos;
@@ -42,6 +43,7 @@ namespace FinvestimaAPI.Controllers
         }
 
         [HttpPost("login")]
+        [EnableRateLimiting("auth")]
         public async Task<ActionResult<UserResponseDto>> Login(LoginDto loginDto)
         {
             var normalizedEmail = _userManager.NormalizeEmail(loginDto.Email?.Trim());
@@ -55,12 +57,21 @@ namespace FinvestimaAPI.Controllers
                 return Unauthorized("Invalid credentials");
             }
 
+            if (await _userManager.IsLockedOutAsync(user))
+            {
+                _logger.LogWarning("Login blocked. Account locked out. UserId: {UserId}", user.Id);
+                return Unauthorized("Account temporarily locked due to repeated failed attempts. Try again later.");
+            }
+
             var passwordValid = await _userManager.CheckPasswordAsync(user, loginDto.Password);
             if (!passwordValid)
             {
+                await _userManager.AccessFailedAsync(user);
                 _logger.LogWarning("Login failed. Invalid password. UserId: {UserId}", user.Id);
                 return Unauthorized("Invalid credentials");
             }
+
+            await _userManager.ResetAccessFailedCountAsync(user);
 
             user.RefreshToken = _tokenService.GenerateRefreshToken();
             user.RefreshTokenExpiryTime = DateTime.UtcNow.Add(RefreshExpiry);
@@ -77,6 +88,7 @@ namespace FinvestimaAPI.Controllers
         }
 
         [HttpPost("register")]
+        [EnableRateLimiting("auth")]
         public async Task<ActionResult<UserResponseDto>> Register(RegisterDto registerDto)
         {
             if (string.IsNullOrWhiteSpace(registerDto.Email) ||
@@ -174,6 +186,7 @@ namespace FinvestimaAPI.Controllers
         }
 
         [HttpPost("sendCode/{email}")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> SendCode(string email)
         {
             if (string.IsNullOrWhiteSpace(email))
@@ -212,6 +225,7 @@ namespace FinvestimaAPI.Controllers
         }
 
         [HttpPost("resetPassword")]
+        [EnableRateLimiting("auth")]
         public async Task<ActionResult<UserResponseDto>> ResetPassword(UpdatePasswordDto updatePasswordDto)
         {
             var normalizedEmail = _userManager.NormalizeEmail(updatePasswordDto.Email?.Trim());
@@ -252,6 +266,7 @@ namespace FinvestimaAPI.Controllers
         }
 
         [HttpPost("confirmCode")]
+        [EnableRateLimiting("auth")]
         public async Task<ActionResult<UserResponseDto>> ConfirmCode(ConfirmDto confirmDto)
         {
             var normalizedEmail = _userManager.NormalizeEmail(confirmDto.Email?.Trim());

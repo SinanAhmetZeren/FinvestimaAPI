@@ -37,6 +37,14 @@ namespace FinvestimaAPI.Controllers
             _emailSender = emailSender;
         }
 
+        // Task'a bağlı tüm verilere (mizan, varsayımlar, emsal çarpanlar vs.) erişimde, isteği
+        // yapan kullanıcının o task'ın sahibi olup olmadığını doğrular (IDOR önlemi).
+        private async Task<bool> UserOwnsTaskAsync(Guid valuationTaskId, string? userId)
+        {
+            if (userId == null) return false;
+            return await _context.ValuationTasks.AnyAsync(t => t.Id == valuationTaskId && t.UserId == userId);
+        }
+
         // ── Admin: müşteriye (ödeme/fatura teyit edildikten sonra) hesap + task açar ──────────
         public class AdminCreateUserRequest
         {
@@ -420,6 +428,11 @@ namespace FinvestimaAPI.Controllers
             if (file == null || file.Length == 0)
                 return BadRequest("No file uploaded.");
 
+            var allowedExtensions = new[] { ".xlsx", ".xls", ".csv", ".pdf" };
+            var extension = Path.GetExtension(file.FileName);
+            if (!allowedExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
+                return BadRequest("Desteklenmeyen dosya türü. Yalnızca .xlsx, .xls, .csv veya .pdf yükleyebilirsiniz.");
+
             var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (userId == null)
                 return Unauthorized();
@@ -430,6 +443,9 @@ namespace FinvestimaAPI.Controllers
 
             if (valuationTaskId.HasValue && task == null)
                 return NotFound("ValuationTask bulunamadı.");
+
+            if (task != null && task.UserId != userId)
+                return Forbid();
 
             if (task == null)
             {
@@ -476,7 +492,7 @@ namespace FinvestimaAPI.Controllers
                 mimeType = fileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) ? "text/csv" : "application/pdf";
             }
 
-            var job = new TrialBalanceExtractionJob { Id = Guid.NewGuid(), ValuationTaskId = task.Id, FileName = fileName, Status = ExtractionJobStatus.Pending };
+            var job = new TrialBalanceExtractionJob { Id = Guid.NewGuid(), ValuationTaskId = task.Id, UserId = userId, FileName = fileName, Status = ExtractionJobStatus.Pending };
             _context.TrialBalanceExtractionJobs.Add(job);
             await _context.SaveChangesAsync();
 
@@ -488,10 +504,17 @@ namespace FinvestimaAPI.Controllers
         [HttpGet("upload-trial-balance/{jobId}")]
         public async Task<IActionResult> GetUploadJob(Guid jobId)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (userId == null)
+                return Unauthorized();
+
             var job = await _context.TrialBalanceExtractionJobs.FirstOrDefaultAsync(j => j.Id == jobId);
 
             if (job == null)
                 return NotFound();
+
+            if (job.UserId != userId)
+                return Forbid();
 
             return Ok(new
             {
@@ -524,6 +547,9 @@ namespace FinvestimaAPI.Controllers
         [HttpPost("trial-balance-accounts/manual-edit")]
         public async Task<IActionResult> ManualEdit([FromBody] ManualEditRequest req)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(req.ValuationTaskId, userId)) return Forbid();
+
             _logger.LogWarning("[ManualEdit] received valuationTaskId={ValuationTaskId} year={Year} code={Code}", req.ValuationTaskId, req.Year, req.Code);
             var year = await _context.TrialBalanceYears
                 .FirstOrDefaultAsync(y => y.ValuationTaskId == req.ValuationTaskId && y.Year == req.Year);
@@ -577,6 +603,9 @@ namespace FinvestimaAPI.Controllers
         [HttpPut("trial-balance-accounts/contribution-classifications")]
         public async Task<IActionResult> SaveContributionClassifications([FromBody] SaveContributionClassificationsRequest req)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(req.ValuationTaskId, userId)) return Forbid();
+
             var year = await _context.TrialBalanceYears.Include(y => y.TrialBalanceAccounts)
                 .FirstOrDefaultAsync(y => y.ValuationTaskId == req.ValuationTaskId && y.Year == req.Year);
             if (year == null) return NotFound("TrialBalanceYear bulunamadı.");
@@ -625,6 +654,8 @@ namespace FinvestimaAPI.Controllers
         public async Task<IActionResult> StartComparableMultiples([FromBody] ComparableMultiplesRequestDto req)
         {
             var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(req.ValuationTaskId, userId)) return Forbid();
+
             var job = new ComparableMultiplesJob
             {
                 Id = Guid.NewGuid(),
@@ -649,9 +680,12 @@ namespace FinvestimaAPI.Controllers
         [HttpGet("comparable-multiples/{jobId}")]
         public async Task<IActionResult> GetComparableMultiplesJob(Guid jobId)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             var job = await _context.ComparableMultiplesJobs.FirstOrDefaultAsync(j => j.Id == jobId);
             if (job == null)
                 return NotFound();
+            if (job.UserId != userId)
+                return Forbid();
 
             return Ok(new
             {
@@ -667,6 +701,9 @@ namespace FinvestimaAPI.Controllers
         [HttpGet("valuation-tasks/{valuationTaskId}/comparable-multiples/latest")]
         public async Task<IActionResult> GetLatestComparableMultiplesJob(Guid valuationTaskId)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(valuationTaskId, userId)) return Forbid();
+
             var job = await _context.ComparableMultiplesJobs
                 .Where(j => j.ValuationTaskId == valuationTaskId && j.Status == ExtractionJobStatus.Completed)
                 .OrderByDescending(j => j.CreatedAt)
@@ -687,6 +724,9 @@ namespace FinvestimaAPI.Controllers
         [HttpGet("valuation-tasks/{valuationTaskId}/comparable-multiples-table")]
         public async Task<IActionResult> GetComparableMultiplesTable(Guid valuationTaskId)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(valuationTaskId, userId)) return Forbid();
+
             var rows = await _context.ComparableMultiplesTableRows
                 .Where(r => r.ValuationTaskId == valuationTaskId)
                 .OrderBy(r => r.SortOrder)
@@ -701,6 +741,8 @@ namespace FinvestimaAPI.Controllers
             var task = await _context.ValuationTasks.FirstOrDefaultAsync(t => t.Id == valuationTaskId);
             if (task == null)
                 return NotFound("ValuationTask bulunamadı.");
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (task.UserId != userId) return Forbid();
 
             var existing = await _context.ComparableMultiplesTableRows.Where(r => r.ValuationTaskId == valuationTaskId).ToListAsync();
             _context.ComparableMultiplesTableRows.RemoveRange(existing);
@@ -730,6 +772,9 @@ namespace FinvestimaAPI.Controllers
         [HttpGet("valuation-tasks/{valuationTaskId}/addbacks")]
         public async Task<IActionResult> GetAddbacks(Guid valuationTaskId)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(valuationTaskId, userId)) return Forbid();
+
             var rows = await _context.ValuationAddbacks
                 .Where(r => r.ValuationTaskId == valuationTaskId)
                 .OrderBy(r => r.SortOrder)
@@ -744,6 +789,8 @@ namespace FinvestimaAPI.Controllers
             var task = await _context.ValuationTasks.FirstOrDefaultAsync(t => t.Id == valuationTaskId);
             if (task == null)
                 return NotFound("ValuationTask bulunamadı.");
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (task.UserId != userId) return Forbid();
 
             var existing = await _context.ValuationAddbacks.Where(r => r.ValuationTaskId == valuationTaskId).ToListAsync();
             _context.ValuationAddbacks.RemoveRange(existing);
@@ -772,6 +819,9 @@ namespace FinvestimaAPI.Controllers
         [HttpGet("valuation-tasks/{valuationTaskId}/depreciation-overrides")]
         public async Task<IActionResult> GetDepreciationOverrides(Guid valuationTaskId)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(valuationTaskId, userId)) return Forbid();
+
             var rows = await _context.DepreciationOverrides
                 .Where(r => r.ValuationTaskId == valuationTaskId)
                 .Select(r => new { r.Year, r.Amount })
@@ -785,6 +835,8 @@ namespace FinvestimaAPI.Controllers
             var task = await _context.ValuationTasks.FirstOrDefaultAsync(t => t.Id == valuationTaskId);
             if (task == null)
                 return NotFound("ValuationTask bulunamadı.");
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (task.UserId != userId) return Forbid();
 
             var existing = await _context.DepreciationOverrides.Where(r => r.ValuationTaskId == valuationTaskId).ToListAsync();
             _context.DepreciationOverrides.RemoveRange(existing);
@@ -808,6 +860,9 @@ namespace FinvestimaAPI.Controllers
         [HttpGet("valuation-tasks/{valuationTaskId}/assumptions")]
         public async Task<IActionResult> GetAssumptions(Guid valuationTaskId)
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!await UserOwnsTaskAsync(valuationTaskId, userId)) return Forbid();
+
             var row = await _context.ValuationAssumptions.FirstOrDefaultAsync(r => r.ValuationTaskId == valuationTaskId);
             if (row == null) return Ok(new { assumptions = (JsonElement?)null });
             return Ok(new { assumptions = JsonSerializer.Deserialize<JsonElement>(row.AssumptionsJson) });
@@ -824,6 +879,8 @@ namespace FinvestimaAPI.Controllers
             var task = await _context.ValuationTasks.FirstOrDefaultAsync(t => t.Id == valuationTaskId);
             if (task == null)
                 return NotFound("ValuationTask bulunamadı.");
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (task.UserId != userId) return Forbid();
 
             var row = await _context.ValuationAssumptions.FirstOrDefaultAsync(r => r.ValuationTaskId == valuationTaskId);
             var json = JsonSerializer.Serialize(req.Assumptions);
@@ -851,6 +908,8 @@ namespace FinvestimaAPI.Controllers
         {
             var task = await _context.ValuationTasks.FirstOrDefaultAsync(t => t.Id == valuationTaskId);
             if (task == null) return NotFound("ValuationTask bulunamadı.");
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (task.UserId != userId) return Forbid();
             if (task.AccountingStandard == AccountingStandard.UsGaap)
                 return BadRequest("Bu hesaplama sadece Tekdüzen task'ları için geçerli.");
 
@@ -914,6 +973,11 @@ namespace FinvestimaAPI.Controllers
 
             if (task == null)
                 return NotFound();
+
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            var isAdmin = User.IsInRole("Admin");
+            if (task.UserId != userId && !isAdmin)
+                return Forbid();
 
             return Ok(new
             {
